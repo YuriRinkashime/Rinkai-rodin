@@ -1,0 +1,354 @@
+name: Build Rinkai Kernel (rodin / noroot)
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      build_name_suffix:
+        description: 'Optional alphanumeric suffix for zip/artifact name'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TOOLCHAIN_COMMIT: '28337064939c0b4bb5804cddf35fb03d860edcf6'
+  TOOLCHAIN_DIR: 'clang-r614150'
+  EXPECTED_AFDO_SHA256: 'b27ba364e664c5d83daae4cece90dffe95b6388bc2c214c2b2e1a5f35b0654b2'
+
+jobs:
+  build-rodin-noroot:
+    name: Build rodin (noroot / Clang 23 + ThinLTO)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Free runner disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc \
+            bison \
+            build-essential \
+            ca-certificates \
+            cpio \
+            curl \
+            device-tree-compiler \
+            dwarves \
+            flex \
+            git \
+            kmod \
+            libelf-dev \
+            libssl-dev \
+            libzstd-dev \
+            lz4 \
+            perl \
+            python3 \
+            rsync \
+            unzip \
+            xz-utils \
+            zip \
+            zstd
+          pahole --version
+
+      - name: Cache Android Clang 23.0.1 (r614150)
+        id: cache-clang
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/toolchain/${{ env.TOOLCHAIN_DIR }}
+          key: android-${{ env.TOOLCHAIN_DIR }}-${{ env.TOOLCHAIN_COMMIT }}
+
+      - name: Fetch pinned Android Clang 23.0.1 (r614150)
+        if: steps.cache-clang.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          TOOLCHAIN_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86"
+          CACHE_REPO="${RUNNER_TEMP}/android-clang-repo"
+          TARGET="${RUNNER_TEMP}/toolchain/${TOOLCHAIN_DIR}"
+
+          rm -rf "${CACHE_REPO}" "${TARGET}"
+          mkdir -p "$(dirname "${TARGET}")"
+
+          git init "${CACHE_REPO}"
+          git -C "${CACHE_REPO}" remote add origin "${TOOLCHAIN_URL}"
+          git -C "${CACHE_REPO}" fetch --depth=1 --filter=blob:none origin "${TOOLCHAIN_COMMIT}"
+          git -C "${CACHE_REPO}" sparse-checkout init --cone
+          git -C "${CACHE_REPO}" sparse-checkout set "${TOOLCHAIN_DIR}"
+          git -C "${CACHE_REPO}" checkout --detach FETCH_HEAD
+
+          ACTUAL_COMMIT="$(git -C "${CACHE_REPO}" rev-parse HEAD)"
+          if [[ "${ACTUAL_COMMIT}" != "${TOOLCHAIN_COMMIT}" ]]; then
+            echo "ERROR: Unexpected toolchain commit: ${ACTUAL_COMMIT}" >&2
+            exit 1
+          fi
+
+          mv "${CACHE_REPO}/${TOOLCHAIN_DIR}" "${TARGET}"
+          rm -rf "${CACHE_REPO}"
+
+      - name: Verify Clang toolchain and AutoFDO profile
+        run: |
+          set -euo pipefail
+          CLANG_BIN="${RUNNER_TEMP}/toolchain/${TOOLCHAIN_DIR}/bin"
+          CV="$("${CLANG_BIN}/clang" --version | head -n1)"
+          LV="$("${CLANG_BIN}/ld.lld" --version | head -n1)"
+          echo "Clang: ${CV}"
+          echo "LLD:   ${LV}"
+
+          grep -q 'clang version 23\.0\.1' <<<"${CV}"
+          grep -q '16311247' <<<"${CV}"
+          grep -q 'r614150' <<<"${CV}"
+          grep -q 'LLD 23\.0\.1' <<<"${LV}"
+
+          AFDO_PROFILE="android/gki/aarch64/afdo/kernel.afdo"
+          [[ -f "${AFDO_PROFILE}" ]]
+          AFDO_SHA256="$(sha256sum "${AFDO_PROFILE}" | awk '{print $1}')"
+          echo "AutoFDO SHA256: ${AFDO_SHA256}"
+          [[ "${AFDO_SHA256}" == "${EXPECTED_AFDO_SHA256}" ]]
+
+      - name: Configure and build noroot rodin kernel (Clang + ThinLTO + AutoFDO)
+        run: |
+          set -euo pipefail
+          export PATH="${RUNNER_TEMP}/toolchain/${TOOLCHAIN_DIR}/bin:${PATH}"
+
+          MAKE_ARGS=(
+            -j"$(nproc)"
+            O=out
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CLANG_AUTOFDO_PROFILE="${GITHUB_WORKSPACE}/android/gki/aarch64/afdo/kernel.afdo"
+            KCFLAGS="-D__ANDROID_COMMON_KERNEL__"
+          )
+
+          make "${MAKE_ARGS[@]}" gki_defconfig
+          scripts/kconfig/merge_config.sh -m -O out out/.config arch/arm64/configs/evonix.config
+          make "${MAKE_ARGS[@]}" olddefconfig
+          make "${MAKE_ARGS[@]}" Image
+
+      - name: Verify built Image, ThinLTO, and noroot invariants
+        id: verify
+        run: |
+          set -euo pipefail
+          IMAGE="out/arch/arm64/boot/Image"
+          CFG="out/embedded.config"
+
+          [[ -f "${IMAGE}" ]]
+          [[ -f "out/vmlinux" ]]
+          [[ -f "out/modules.builtin" ]]
+          [[ -f "out/include/config/kernel.release" ]]
+
+          scripts/extract-ikconfig "${IMAGE}" > "${CFG}"
+
+          for option in \
+            CONFIG_LTO=y \
+            CONFIG_LTO_CLANG=y \
+            CONFIG_LTO_CLANG_THIN=y \
+            CONFIG_AUTOFDO_CLANG=y \
+            CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y \
+            CONFIG_ARM64_TUNE_CORTEX_A725=y \
+            CONFIG_EVONIX_RODIN_SCHED_SLICE_US=500 \
+            CONFIG_EVONIX_RODIN_UI_WAKEUP=y \
+            CONFIG_EVONIX_RODIN_SHORT_SLICE=y \
+            CONFIG_NR_CPUS=32 \
+            CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y \
+            CONFIG_EVONIX_RODIN_PM_WQ=y \
+            CONFIG_NO_HZ_IDLE=y \
+            CONFIG_HIGH_RES_TIMERS=y \
+            CONFIG_CPU_IDLE=y \
+            CONFIG_ARM_PSCI_CPUIDLE=y \
+            CONFIG_PM_USERSPACE_AUTOSLEEP=y \
+            CONFIG_SUSPEND=y \
+            CONFIG_SUSPEND_FREEZER=y \
+            CONFIG_ENERGY_MODEL=y \
+            CONFIG_ZRAM=m \
+            CONFIG_ZSMALLOC=m \
+            CONFIG_ZRAM_WRITEBACK=y \
+            CONFIG_ZRAM_MULTI_COMP=y \
+            CONFIG_BBG=y \
+            CONFIG_RCU_LAZY=y \
+            CONFIG_KFENCE=y \
+            CONFIG_KFENCE_DEFERRABLE=y
+          do
+            if ! grep -qx "${option}" "${CFG}"; then
+              echo "ERROR: Missing expected config option: ${option}" >&2
+              exit 1
+            fi
+          done
+
+          if grep -qx 'CONFIG_LTO_NONE=y' "${CFG}"; then
+            echo "ERROR: CONFIG_LTO_NONE=y unexpectedly enabled." >&2
+            exit 1
+          fi
+
+          if grep -Eq '^CONFIG_KSU(_[A-Z0-9_]+)?=[ym]$' "${CFG}"; then
+            echo "ERROR: noroot build unexpectedly contains KernelSU/SUSFS config." >&2
+            exit 1
+          fi
+
+          if grep -Eq '(^|/)(zram|zsmalloc)\.ko$' out/modules.builtin; then
+            echo "ERROR: zram/zsmalloc unexpectedly built into Image instead of modular." >&2
+            exit 1
+          fi
+
+          grep '^CONFIG_LSM=' "${CFG}" | grep -q 'baseband_guard'
+          if grep -Eq '^CONFIG_BBG_BLOCK_(BOOT|RECOVERY)=y$' "${CFG}"; then
+            echo "ERROR: Baseband-guard unexpectedly blocks boot/recovery updates." >&2
+            exit 1
+          fi
+
+          KERNEL_RELEASE="$(cat out/include/config/kernel.release)"
+          KERNEL_BANNER="$(strings "${IMAGE}" | grep -m1 'Linux version' || true)"
+
+          echo "Kernel release: ${KERNEL_RELEASE}"
+          echo "Kernel banner:  ${KERNEL_BANNER}"
+
+          [[ "${KERNEL_RELEASE}" == 6.6.*-Rinkai-rodin-* ]]
+          grep -Fq "${KERNEL_RELEASE}" <<<"${KERNEL_BANNER}"
+          grep -q 'clang version 23\.0\.1' <<<"${KERNEL_BANNER}"
+          grep -q 'r614150' <<<"${KERNEL_BANNER}"
+
+          echo "kernel_release=${KERNEL_RELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "kernel_banner=${KERNEL_BANNER}" >> "${GITHUB_OUTPUT}"
+
+      - name: Package boot-only AnyKernel3 zip (locked to rodin) and SHA256
+        id: package
+        env:
+          KERNEL_RELEASE: ${{ steps.verify.outputs.kernel_release }}
+          RAW_SUFFIX: ${{ inputs.build_name_suffix }}
+        run: |
+          set -euo pipefail
+          AK3_DIR="${RUNNER_TEMP}/AnyKernel3"
+          ART_DIR="${RUNNER_TEMP}/artifacts"
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+
+          CLEAN_SUFFIX=""
+          SANITIZED="$(echo "${RAW_SUFFIX}" | tr -cd 'A-Za-z0-9._-')"
+          if [[ -n "${SANITIZED}" ]]; then
+            CLEAN_SUFFIX="-${SANITIZED}"
+          fi
+
+          ZIP_BASE="${KERNEL_RELEASE}-noroot-${SHORT_SHA}${CLEAN_SUFFIX}"
+          ZIP_NAME="${ZIP_BASE}.zip"
+
+          rm -rf "${AK3_DIR}" "${ART_DIR}"
+          mkdir -p "${ART_DIR}"
+
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "${AK3_DIR}"
+          rm -rf "${AK3_DIR}/.git" "${AK3_DIR}/README.md" "${AK3_DIR}/modules" "${AK3_DIR}/patch" "${AK3_DIR}/ramdisk"
+
+          cp out/arch/arm64/boot/Image "${AK3_DIR}/Image"
+
+          cat > "${AK3_DIR}/anykernel.sh" <<EOF
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          ### AnyKernel setup
+          # global properties
+          properties() { '
+          kernel.string=Rinkai Kernel (${KERNEL_RELEASE}) [noroot] for POCO X7 Pro (rodin)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=rodin
+          device.name2=
+          device.name3=
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
+
+          ### AnyKernel install
+          # boot shell variables
+          block=boot;
+          is_slot_device=auto;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          # import functions/variables and setup patching - see for reference (DO NOT REMOVE)
+          . tools/ak3-core.sh;
+
+          # boot install (GKI boot-only: replace kernel Image without modifying ramdisk)
+          split_boot;
+          flash_boot;
+          ## end boot install
+          EOF
+
+          chmod 0755 "${AK3_DIR}/anykernel.sh"
+
+          # Assert device check lock before zipping
+          grep -qx 'do.devicecheck=1' "${AK3_DIR}/anykernel.sh"
+          grep -qx 'device.name1=rodin' "${AK3_DIR}/anykernel.sh"
+          grep -qx 'do.modules=0' "${AK3_DIR}/anykernel.sh"
+
+          (
+            cd "${AK3_DIR}"
+            zip -r9 "${ART_DIR}/${ZIP_NAME}" .
+          )
+
+          (
+            cd "${ART_DIR}"
+            sha256sum "${ZIP_NAME}" > "${ZIP_NAME}.sha256"
+            sha256sum -c "${ZIP_NAME}.sha256"
+          )
+
+          ZIP_SHA256="$(awk '{print $1}' "${ART_DIR}/${ZIP_NAME}.sha256")"
+          unzip -l "${ART_DIR}/${ZIP_NAME}"
+
+          echo "artifact_name=${ZIP_BASE}" >> "${GITHUB_OUTPUT}"
+          echo "zip_name=${ZIP_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "zip_sha256=${ZIP_SHA256}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload flashable zip and SHA256 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: |
+            ${{ runner.temp }}/artifacts/*.zip
+            ${{ runner.temp }}/artifacts/*.sha256
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish build summary
+        env:
+          KERNEL_RELEASE: ${{ steps.verify.outputs.kernel_release }}
+          KERNEL_BANNER: ${{ steps.verify.outputs.kernel_banner }}
+          ZIP_NAME: ${{ steps.package.outputs.zip_name }}
+          ZIP_SHA256: ${{ steps.package.outputs.zip_sha256 }}
+        run: |
+          {
+            echo "## Rinkai Kernel Build Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Release | \`${KERNEL_RELEASE}\` |"
+            echo "| Variant | \`noroot\` (boot-only AnyKernel3, locked to \`rodin\`) |"
+            echo "| Toolchain | Android Clang 23.0.1 (\`clang-r614150\`) + ThinLTO + AutoFDO |"
+            echo "| Package | \`${ZIP_NAME}\` |"
+            echo "| SHA256 | \`${ZIP_SHA256}\` |"
+            echo ""
+            echo "\`\`\`text"
+            echo "${KERNEL_BANNER}"
+            echo "\`\`\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

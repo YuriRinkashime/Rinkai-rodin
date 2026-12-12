@@ -2,13 +2,13 @@
 VERSION = 6
 PATCHLEVEL = 6
 SUBLEVEL = 144
-EXTRAVERSION = -EVONIX-HOS-V4.6.1
-NAME = EVONIX
+EXTRAVERSION = -Rinkai-rodin-v0.1
+NAME = Rinkai
 
-# EVONIX build identity
+# Rinkai build identity
 # Override Kleaf's generic build-user/build-host identity.
-override KBUILD_BUILD_USER := Neeschal
-override KBUILD_BUILD_HOST := code
+override KBUILD_BUILD_USER := rinkai
+override KBUILD_BUILD_HOST := rodin
 export KBUILD_BUILD_USER KBUILD_BUILD_HOST
 
 # *DOCUMENTATION*
